@@ -232,7 +232,7 @@ impl Client {
 
                 // Periodically print hashrate (once per second window)
                 let elapsed = window_start.elapsed();
-                if elapsed.as_secs_f64() >= 1.0 {
+                if elapsed.as_secs_f64() >= 5.0 {
                     let hps = hashes as f64 / elapsed.as_secs_f64();
                     info!("Hashrate: {:.2} H/s", hps);
                     hashes = 0;

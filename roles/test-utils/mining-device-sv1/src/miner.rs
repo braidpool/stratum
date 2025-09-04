@@ -78,9 +78,12 @@ impl Miner {
         hash.reverse();
         let hash = U256::from_big_endian(hash.as_ref());
         if hash < *self.target.as_ref().ok_or(())? {
+            // Format target and hash as big-endian 32-byte hex strings
+            let target_hex = format!("{:064x}", self.target.as_ref().unwrap());
+            let hash_hex = format!("{:064x}", hash);
             info!(
-                "Found share with nonce: {}, for target: {:?}, hash: {:?}",
-                header.nonce, self.target, hash
+                "Found share with nonce: {}, for target: {}, hash: {}",
+                header.nonce, target_hex, hash_hex
             );
             Ok(())
         } else {
