@@ -242,14 +242,14 @@ impl JobFactory {
 
         // Create transaction input
         let tx_in = TxIn {
-            previous_output: OutPoint::null(),
+            previous_output: OutPoint { txid: bitcoin::Txid::from_byte_array([0u8; 32]), vout: u32::MAX },
             script_sig: script_sig.into(),
             sequence: Sequence(m.coinbase_tx_input_n_sequence),
             witness: Witness::from(vec![vec![0; 32]]),
         };
 
         Ok(Transaction {
-            version: Version::non_standard(m.coinbase_tx_version as i32),
+            version: Version::maybe_non_standard(m.coinbase_tx_version),
             lock_time: LockTime::from_consensus(m.coinbase_tx_locktime),
             input: vec![tx_in],
             output: deserialized_outputs,
@@ -310,7 +310,8 @@ impl JobFactory {
     ) -> Result<Transaction, JobFactoryError> {
         // check that the sum of the additional coinbase outputs is equal to the value remaining in
         // the active template
-        let mut coinbase_reward_outputs_sum = Amount::from_sat(0);
+        let mut coinbase_reward_outputs_sum =
+            Amount::from_sat(0).map_err(|_| JobFactoryError::InvalidCoinbaseOutputsSum)?;
         for output in coinbase_reward_outputs.iter() {
             coinbase_reward_outputs_sum = coinbase_reward_outputs_sum
                 .checked_add(output.value)
@@ -340,14 +341,14 @@ impl JobFactory {
         script_sig.extend_from_slice(&[0; MAX_EXTRANONCE_LEN]);
 
         let tx_in = TxIn {
-            previous_output: OutPoint::null(),
+            previous_output: OutPoint { txid: bitcoin::Txid::from_byte_array([0u8; 32]), vout: u32::MAX },
             script_sig: script_sig.into(),
             sequence: Sequence(template.coinbase_tx_input_sequence),
             witness: Witness::from(vec![vec![0; 32]]),
         };
 
         Ok(Transaction {
-            version: Version::non_standard(template.coinbase_tx_version as i32),
+            version: Version::maybe_non_standard(template.coinbase_tx_version),
             lock_time: LockTime::from_consensus(template.coinbase_tx_locktime),
             input: vec![tx_in],
             output: outputs,

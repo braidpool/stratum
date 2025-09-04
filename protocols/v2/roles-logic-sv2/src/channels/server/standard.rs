@@ -391,15 +391,15 @@ impl<'a> StandardChannel<'a> {
         let header = Header {
             version: Version::from_consensus(share.version as i32),
             prev_blockhash: u256_to_block_hash(prev_hash.clone()),
-            merkle_root: (*Hash::from_bytes_ref(&merkle_root)).into(),
-            time: share.ntime,
+            merkle_root: bitcoin::hash_types::TxMerkleNode::from_byte_array(merkle_root),
+            time: share.ntime.into(),
             bits: nbits,
             nonce: share.nonce,
         };
 
         // convert the header hash to a target type for easy comparison
         let hash = header.block_hash();
-        let raw_hash: [u8; 32] = *hash.to_raw_hash().as_ref();
+        let raw_hash: [u8; 32] = hash.to_byte_array();
         let hash_as_target: Target = raw_hash.into();
         let hash_as_diff = target_to_difficulty(hash_as_target.clone());
         let network_target = BitcoinTarget::from_compact(nbits);
@@ -424,21 +424,21 @@ impl<'a> StandardChannel<'a> {
             self.share_accounting.update_share_accounting(
                 target_to_difficulty(self.target.clone()) as u64,
                 share.sequence_number,
-                hash.to_raw_hash(),
+                bitcoin::hashes::sha256d::Hash::from_byte_array(hash.to_byte_array()),
             );
 
             let mut script_sig = job.get_template().coinbase_prefix.to_vec();
             script_sig.extend(job.get_extranonce_prefix());
 
             let tx_in = TxIn {
-                previous_output: OutPoint::null(),
+                previous_output: OutPoint { txid: bitcoin::Txid::from_byte_array([0u8; 32]), vout: u32::MAX },
                 script_sig: script_sig.into(),
                 sequence: Sequence(job.get_template().coinbase_tx_input_sequence),
                 witness: Witness::from(vec![vec![0; 32]]),
             };
 
             let coinbase = Transaction {
-                version: TxVersion::non_standard(job.get_template().coinbase_tx_version as i32),
+                version: TxVersion::maybe_non_standard(job.get_template().coinbase_tx_version),
                 lock_time: LockTime::from_consensus(job.get_template().coinbase_tx_locktime),
                 input: vec![tx_in],
                 output: job.get_coinbase_outputs().to_vec(),
@@ -456,14 +456,16 @@ impl<'a> StandardChannel<'a> {
 
         // check if the share hash meets the channel target
         if hash_as_target <= self.target {
-            if self.share_accounting.is_share_seen(hash.to_raw_hash()) {
+            if self.share_accounting.is_share_seen(bitcoin::hashes::sha256d::Hash::from_byte_array(
+                hash.to_byte_array(),
+            )) {
                 return Err(ShareValidationError::DuplicateShare);
             }
 
             self.share_accounting.update_share_accounting(
                 target_to_difficulty(self.target.clone()) as u64,
                 share.sequence_number,
-                hash.to_raw_hash(),
+                bitcoin::hashes::sha256d::Hash::from_byte_array(hash.to_byte_array()),
             );
 
             // update the best diff

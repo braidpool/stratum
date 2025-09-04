@@ -1321,7 +1321,7 @@ mod test {
         };
 
         let tx_in = bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint::null(),
+            previous_output: bitcoin::OutPoint { txid: bitcoin::Txid::from_byte_array([0u8; 32]), vout: u32::MAX },
             script_sig: bip34_bytes.into(),
             sequence: bitcoin::Sequence(coinbase_tx_input_sequence),
             witness,

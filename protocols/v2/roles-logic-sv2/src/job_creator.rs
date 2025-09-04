@@ -194,7 +194,7 @@ fn new_extended_job(
 ) -> Result<NewExtendedMiningJob<'static>, Error> {
     coinbase_outputs[0].value = match new_template.coinbase_tx_value_remaining.checked_mul(1) {
         //check that value_remaining is updated by TP
-        Some(result) => Amount::from_sat(result),
+        Some(result) => Amount::from_sat(result).map_err(|_| Error::ValueRemainingNotUpdated)?,
         None => return Err(Error::ValueRemainingNotUpdated),
     };
     let tx_version = new_template
@@ -306,13 +306,16 @@ fn coinbase(
     let mut script_sig = script_sig_prefix;
     script_sig.extend_from_slice(&vec![0; extranonce_len as usize]);
     let tx_in = TxIn {
-        previous_output: OutPoint::null(),
+        previous_output: OutPoint {
+            txid: bitcoin::Txid::from_byte_array([0u8; 32]),
+            vout: u32::MAX,
+        },
         script_sig: script_sig.into(),
         sequence: bitcoin::Sequence(sequence),
         witness,
     };
     Ok(Transaction {
-        version: Version::non_standard(version),
+        version: Version::maybe_non_standard(version as u32),
         lock_time: LockTime::from_consensus(lock_time),
         input: vec![tx_in],
         output: coinbase_outputs.to_vec(),
@@ -367,7 +370,7 @@ impl StrippedCoinbaseTx {
             .len()
             - full_extranonce_len;
         Ok(Self {
-            version: tx.version.0 as u32,
+            version: tx.version.into(),
             inputs: tx
                 .input
                 .iter()

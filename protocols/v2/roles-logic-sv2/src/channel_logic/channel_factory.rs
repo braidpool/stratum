@@ -458,15 +458,15 @@ impl ChannelFactory {
         let header = Header {
             version: Version::from_consensus(version),
             prev_blockhash,
-            merkle_root: (*Hash::from_bytes_ref(&merkle_root)).into(),
-            time: m.get_n_time(),
+            merkle_root: hash_types::TxMerkleNode::from_byte_array(merkle_root),
+            time: m.get_n_time().into(),
             bits: CompactTarget::from_consensus(bits),
             nonce: m.get_nonce(),
         };
 
         trace!("On checking target header is: {:?}", header);
         let hash_ = header.block_hash();
-        let hash: [u8; 32] = *hash_.to_raw_hash().as_ref();
+        let hash: [u8; 32] = hash_.to_byte_array();
 
         if tracing::level_enabled!(tracing::Level::DEBUG)
             || tracing::level_enabled!(tracing::Level::TRACE)
@@ -486,7 +486,7 @@ impl ChannelFactory {
         let hash: Target = hash.into();
 
         if hash <= bitcoin_target {
-            let mut print_hash: [u8; 32] = *hash_.to_raw_hash().as_ref();
+            let mut print_hash: [u8; 32] = hash_.to_byte_array();
             print_hash.reverse();
 
             info!(

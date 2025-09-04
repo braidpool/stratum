@@ -135,7 +135,7 @@ impl<'a> ExtendedJob<'a> {
             .to_vec()
             .try_into()
             .map_err(|_| ExtendedJobError::FailedToSerializeCoinbasePrefix)?;
-        let coinbase_tx_version = deserialized_coinbase.version.0 as u32;
+        let coinbase_tx_version: u32 = deserialized_coinbase.version.into();
         let coinbase_tx_locktime = deserialized_coinbase.lock_time.to_consensus_u32();
         let coinbase_tx_input_n_sequence = deserialized_coinbase.input[0].sequence.0 as u32;
 

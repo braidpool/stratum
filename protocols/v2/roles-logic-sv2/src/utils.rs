@@ -749,8 +749,8 @@ fn test_merkle_root_from_path() {
 /// Converts a `u256` to a [`BlockHash`] type.
 pub fn u256_to_block_hash(v: U256<'static>) -> BlockHash {
     let hash: [u8; 32] = v.to_vec().try_into().unwrap();
-    let hash = Hash::from_slice(&hash).unwrap();
-    BlockHash::from_raw_hash(hash)
+    let hash = bitcoin::hashes::sha256d::Hash::from_slice(&hash).unwrap();
+    BlockHash::from_byte_array(hash.to_byte_array())
 }
 
 // Returns a new `Header`.
@@ -779,17 +779,15 @@ pub(crate) fn new_header(
     }
     let mut prev_hash_arr = [0u8; 32];
     prev_hash_arr.copy_from_slice(prev_hash);
-    let prev_hash = DHash::from_bytes_ref(&prev_hash_arr);
 
     let mut merkle_root_arr = [0u8; 32];
     merkle_root_arr.copy_from_slice(merkle_root);
-    let merkle_root = DHash::from_bytes_ref(&merkle_root_arr);
 
     Ok(Header {
         version: Version::from_consensus(version),
-        prev_blockhash: BlockHash::from_raw_hash(*prev_hash),
-        merkle_root: TxMerkleNode::from_raw_hash(*merkle_root),
-        time,
+        prev_blockhash: BlockHash::from_byte_array(prev_hash_arr),
+        merkle_root: TxMerkleNode::from_byte_array(merkle_root_arr),
+        time: time.into(),
         bits: CompactTarget::from_consensus(bits),
         nonce,
     })
@@ -843,17 +841,18 @@ impl<'a> From<BlockCreator<'a>> for bitcoin::Block {
             let id_bytes: &[u8; 32] = id.as_ref();
             path.push(id_bytes.to_vec());
         }
-        let merkle_root =
+        let merkle_root_vec =
             merkle_root_from_path(&coinbase_pre[..], &coinbase_suf[..], &extranonce[..], &path)
                 .expect("Invalid coinbase");
-        let merkle_root = Hash::from_slice(merkle_root.as_slice()).unwrap();
+        let merkle_root_arr: [u8; 32] = merkle_root_vec.as_slice().try_into().unwrap();
+        let merkle_root = TxMerkleNode::from_byte_array(merkle_root_arr);
 
         let prev_blockhash = u256_to_block_hash(message.prev_hash.into_static());
         let header = Header {
             version: Version::from_consensus(message.version as i32),
             prev_blockhash,
             merkle_root,
-            time: message.ntime,
+            time: message.ntime.into(),
             bits: CompactTarget::from_consensus(message.nbits),
             nonce: message.nonce,
         };
@@ -862,12 +861,7 @@ impl<'a> From<BlockCreator<'a>> for bitcoin::Block {
         let coinbase = consensus::deserialize(&coinbase[..]).unwrap();
         tx_list.insert(0, coinbase);
 
-        let mut block = Block {
-            header,
-            txdata: tx_list.clone(),
-        };
-
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        let block = Block::new_unchecked(header, tx_list.clone());
         block
     }
 }

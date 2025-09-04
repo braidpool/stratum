@@ -55,14 +55,15 @@ impl Miner {
         let merkle_root = DHash::from_byte_array(merkle_root);
         let header = Header {
             version: Version::from_consensus(new_job.version as i32),
-            prev_blockhash: BlockHash::from_raw_hash(prev_hash),
-            merkle_root: TxMerkleNode::from_raw_hash(merkle_root),
-            time: std::time::SystemTime::now()
+            prev_blockhash: BlockHash::from_byte_array(prev_hash.to_byte_array()),
+            merkle_root: TxMerkleNode::from_byte_array(merkle_root.to_byte_array()),
+            time: (std::time::SystemTime::now()
                 .duration_since(
                     std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(60),
                 )
                 .unwrap()
-                .as_secs() as u32,
+                .as_secs() as u32)
+                .into(),
             bits: CompactTarget::from_consensus(new_job.nbits),
             nonce: 0,
         };
@@ -74,7 +75,7 @@ impl Miner {
     pub(crate) fn next_share(&mut self) -> Result<(), ()> {
         let header = self.header.as_ref().ok_or(())?;
         let hash_ = header.block_hash();
-        let mut hash: [u8; 32] = *hash_.to_raw_hash().as_ref();
+        let mut hash: [u8; 32] = hash_.to_byte_array();
         hash.reverse();
         let hash = U256::from_big_endian(hash.as_ref());
         if hash < *self.target.as_ref().ok_or(())? {

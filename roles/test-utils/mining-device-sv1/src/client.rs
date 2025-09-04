@@ -90,6 +90,8 @@ impl Client {
             );
             sleep(Duration::from_secs(1)).await;
         };
+        // Improve latency for small JSON-RPC frames
+        stream.set_nodelay(true).ok();
         let (reader, mut writer) = stream.into_split();
 
         // `sender_incoming` listens on socket for incoming messages from the Upstream and sends
@@ -154,6 +156,7 @@ impl Client {
                   loop {
                       let message: String = receiver_outgoing.recv().await.expect("SV1 Miner: Failed to receive message");
                       (writer).write_all(message.as_bytes()).await.expect("SV1 Miner: Failed to write message to socket");
+                      (writer).flush().await.ok();
                       if message.contains("mining.submit") && single_submit {
                           send_stop_submitting.send(true).expect("SV1 Miner: Failed to send stop submitting");
                       }
@@ -184,62 +187,7 @@ impl Client {
         // configure subscribe and authorize
         Self::send_configure(client.clone()).await;
 
-        // Gets the latest candidate block header hash from the `Miner` by calling the `next_share`
-        // method. Mocks the act of the `Miner` incrementing the nonce. Performs this in a loop,
-        // incrementing the nonce each time, to mimic a Mining Device generating continuous hashes.
-        // For each generated block header, sends to the `receiver_share` the relevant values that
-        // generated the candidate block header needed to then format and send as a "mining.submit"
-        // message to the Upstream node.
-        // Is a separate thread as it can be CPU intensive and we do not want to block the reading
-        // and writing of messages to the socket.
-        std::thread::spawn(move || {
-            let mut hashes: u64 = 0;
-            let mut window_start = std::time::Instant::now();
-            loop {
-                // Perform one hash attempt if a header is available
-                let share_found = miner_cloned
-                    .safe_lock(|m| m.next_share())
-                    .unwrap()
-                    .is_ok();
-
-                // Count this as a hash if a header exists (i.e., a hash was attempted)
-                let has_header = miner_cloned.safe_lock(|m| m.header.is_some()).unwrap();
-                if has_header {
-                    hashes += 1;
-                }
-
-                if share_found {
-                    let nonce = miner_cloned.safe_lock(|m| m.header.unwrap().nonce).unwrap();
-                    let time = miner_cloned.safe_lock(|m| m.header.unwrap().time).unwrap();
-                    let job_id = miner_cloned.safe_lock(|m| m.job_id).unwrap();
-                    let version = miner_cloned.safe_lock(|m| m.version).unwrap();
-                    // Sends relevant candidate block header values needed to construct a
-                    // `mining.submit` message to the `receiver_share` in the task that is responsible
-                    // for sending messages to the Upstream node.
-                    if sender_share
-                        .try_send((nonce, job_id.unwrap(), version.unwrap(), time))
-                        .is_err()
-                    {
-                        warn!("Share channel is not available");
-                        return;
-                    }
-                }
-
-                // Increment nonce for next attempt (if a header is present)
-                miner_cloned
-                    .safe_lock(|m| m.header.as_mut().map(|h| h.nonce += 1))
-                    .unwrap();
-
-                // Periodically print hashrate (once per second window)
-                let elapsed = window_start.elapsed();
-                if elapsed.as_secs_f64() >= 5.0 {
-                    let hps = hashes as f64 / elapsed.as_secs_f64();
-                    info!("Hashrate: {:.2} H/s", hps);
-                    hashes = 0;
-                    window_start = std::time::Instant::now();
-                }
-            }
-        });
+        // Mining threads are started once subscribed (see below)
         // Task to receive relevant candidate block header values needed to construct a
         // `mining.submit` message. This message is contructed as a `client_to_server::Submit` and
         // then serialized into json to be sent to the Upstream via the `sender_outgoing` sender.
@@ -255,7 +203,7 @@ impl Client {
               _ = async {
               let recv = receiver_share.clone();
               loop {
-                  let (nonce, job_id, _version, ntime) = recv.recv().await.unwrap();
+                  let (nonce, job_id, _version, ntime): (u32, u32, u32, u32) = recv.recv().await.unwrap();
                   if cloned.clone().safe_lock(|c| c.status).unwrap() != ClientStatus::Subscribed {
                       continue;
                   }
@@ -268,7 +216,7 @@ impl Client {
                       user_name: "user".into(), // TODO: user name should NOT be hardcoded
                       job_id: job_id.to_string(),
                       extra_nonce2,
-                      time: HexU32Be(ntime),
+                      time: HexU32Be(ntime.into()),
                       nonce: HexU32Be(nonce),
                       version_bits: None,
                   };
@@ -289,9 +237,131 @@ impl Client {
                     Self::parse_message(client.clone(), Ok(incoming)).await;
                 }
                 ClientStatus::Subscribed => {
-                    // Suggest a low difficulty to trigger initial work assignment
+                    // Start mining threads now that we are subscribed
+                    fn physical_cpus_fallback() -> usize {
+                        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+                            use std::collections::HashSet;
+                            let mut set: HashSet<(String, String)> = HashSet::new();
+                            let mut phys = String::new();
+                            let mut core = String::new();
+                            for line in cpuinfo.lines() {
+                                if let Some(rest) = line.strip_prefix("physical id\t: ") {
+                                    phys = rest.trim().to_string();
+                                } else if let Some(rest) = line.strip_prefix("core id\t\t: ") {
+                                    core = rest.trim().to_string();
+                                    if !phys.is_empty() {
+                                        set.insert((phys.clone(), core.clone()));
+                                    }
+                                }
+                            }
+                            if !set.is_empty() {
+                                return set.len();
+                            }
+                        }
+                        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+                    }
+
+                    // threads = env MINER_THREADS or default to physical_cpus - 1 (min 1)
+                    let default_threads = physical_cpus_fallback().saturating_sub(1).max(1);
+                    let thread_count = std::env::var("MINER_THREADS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .unwrap_or(default_threads);
+
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    let hashes_total = std::sync::Arc::new(AtomicU64::new(0));
+                    {
+                        let hashes_total = hashes_total.clone();
+                        std::thread::spawn(move || {
+                            let mut last = 0u64;
+                            let mut last_ts = std::time::Instant::now();
+                            loop {
+                                std::thread::sleep(Duration::from_secs(10));
+                                let now = std::time::Instant::now();
+                                let dt = now.duration_since(last_ts).as_secs_f64();
+                                last_ts = now;
+                                let curr = hashes_total.load(Ordering::Relaxed);
+                                let diff = curr.saturating_sub(last);
+                                last = curr;
+                                let hps = (diff as f64) / dt;
+                                info!("Hashrate: {:.2} H/s", hps);
+                            }
+                        });
+                    }
+
+                    for tid in 0..thread_count {
+                        let miner_th = miner_cloned.clone();
+                        let sender_share_th = sender_share.clone();
+                        let hashes_total_th = hashes_total.clone();
+                        std::thread::spawn(move || {
+                            let mut local_nonce: u32 = tid as u32;
+                            let stride: u32 = thread_count as u32;
+                            let mut cached_job: Option<u32> = None;
+                            let mut work_hdr: Option<stratum_common::roles_logic_sv2::bitcoin::block::Header> = None;
+                            let mut cached_target: Option<primitive_types::U256> = None;
+                            let mut cached_version: Option<u32> = None;
+                            let mut cached_time_u32: u32 = 0;
+                            loop {
+                                // Update cache when job changes
+                                let has_header = miner_th
+                                    .safe_lock(|m| {
+                                        if let (Some(h), Some(t)) = (m.header.as_ref(), m.target) {
+                                            if m.job_id != cached_job {
+                                                local_nonce = tid as u32;
+                                                cached_job = m.job_id;
+                                                work_hdr = Some(h.clone());
+                                                cached_target = Some(t);
+                                                cached_version = m.version;
+                                                let t_u32: u32 = h.time.into();
+                                                cached_time_u32 = t_u32;
+                                            }
+                                            true
+                                        } else {
+                                            work_hdr = None;
+                                            cached_target = None;
+                                            false
+                                        }
+                                    })
+                                    .unwrap();
+
+                                if has_header {
+                                    let hdr = work_hdr.as_mut().unwrap();
+                                    hdr.nonce = local_nonce;
+                                    let hash_ = hdr.block_hash();
+                                    let mut hash = hash_.to_byte_array();
+                                    hash.reverse();
+                                    let hash_u256 = primitive_types::U256::from_big_endian(hash.as_ref());
+                                    hashes_total_th.fetch_add(1, Ordering::Relaxed);
+                                    local_nonce = local_nonce.wrapping_add(stride);
+                                    if let Some(target) = cached_target {
+                                        if hash_u256 < target {
+                                            if sender_share_th
+                                                .try_send((
+                                                    hdr.nonce,
+                                                    cached_job.unwrap_or(0),
+                                                    cached_version.unwrap_or(0),
+                                                    cached_time_u32,
+                                                ))
+                                                .is_err()
+                                            {
+                                                warn!("Share channel is not available");
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    if (local_nonce & 0xFFFF) == 0 {
+                                        std::thread::yield_now();
+                                    }
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                            }
+                        });
+                    }
+
+                    // Suggest a low difficulty then authorize the worker
                     Self::send_suggest_difficulty(client.clone(), 1).await;
-                    // Then authorize the worker
                     Self::send_authorize(client.clone()).await;
                     break;
                 }
@@ -324,7 +394,7 @@ impl Client {
         // If we have a line (1 line represents 1 sv1 incoming message), then handle that message
         if let Ok(line) = incoming_message {
             info!(
-                "CLIENT {} - Received: {}",
+                "CLIENT {} - Received: \n\t{}",
                 self_.safe_lock(|s| s.client_id).unwrap(),
                 line
             );
@@ -342,8 +412,9 @@ impl Client {
 
     /// Send SV1 messages to the receiver_outgoing which writes to the socket (aka Upstream node)
     async fn send_message(sender: Sender<String>, msg: json_rpc::Message) {
+        // Properly terminate with a single newline so upstream line readers can parse immediately
         let msg = format!("{}\n", serde_json::to_string(&msg).unwrap());
-        info!(" - Send: {}", &msg);
+        info!(" - Send: \n\t{}", &msg);
         sender.send(msg).await.unwrap();
     }
 
