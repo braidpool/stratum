@@ -9,7 +9,7 @@ pub(crate) use client::Client;
 async fn main() {
     tracing_subscriber::fmt().init();
 
-    const ADDR: &str = "127.0.0.1:34255";
+    const ADDR: &str = "127.0.0.1:3333";
     Client::connect(
         80,
         SocketAddr::from_str(ADDR).expect("Invalid upstream address"),

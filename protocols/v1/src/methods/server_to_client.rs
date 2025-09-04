@@ -506,13 +506,20 @@ impl TryFrom<&Response> for Configure {
 
             // version-rolling.min-bit-count is often not returned by stratum servers,
             // but min-bit-count should be taken into consideration in the returned mask
-            let version_rolling_min_bit_count: HexU32Be = match version_rolling_min_bit_count {
-                Some(version_rolling_min_bit_count) => version_rolling_min_bit_count
-                    .as_str()
-                    .ok_or_else(|| ParsingMethodError::UnexpectedObjectParams(params.clone()))?
-                    .try_into()?,
-                None => HexU32Be(0),
-            };
+        let version_rolling_min_bit_count: HexU32Be = match version_rolling_min_bit_count {
+            Some(version_rolling_min_bit_count) => {
+                // Some pools return this as a number (e.g., 0) instead of a hex string.
+                if let Some(s) = version_rolling_min_bit_count.as_str() {
+                    s.try_into()?
+                } else if let Some(n) = version_rolling_min_bit_count.as_u64() {
+                    // Safe cast: protocol range fits within u32 for this field.
+                    HexU32Be(n as u32)
+                } else {
+                    return Err(ParsingMethodError::UnexpectedObjectParams(params.clone()));
+                }
+            }
+            None => HexU32Be(0),
+        };
 
             version_rolling = Some(VersionRollingParams {
                 version_rolling: vr,

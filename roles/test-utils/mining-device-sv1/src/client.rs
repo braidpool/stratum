@@ -192,28 +192,53 @@ impl Client {
         // message to the Upstream node.
         // Is a separate thread as it can be CPU intensive and we do not want to block the reading
         // and writing of messages to the socket.
-        std::thread::spawn(move || loop {
-            if miner_cloned.safe_lock(|m| m.next_share()).unwrap().is_ok() {
-                let nonce = miner_cloned.safe_lock(|m| m.header.unwrap().nonce).unwrap();
-                let time = miner_cloned.safe_lock(|m| m.header.unwrap().time).unwrap();
-                let job_id = miner_cloned.safe_lock(|m| m.job_id).unwrap();
-                let version = miner_cloned.safe_lock(|m| m.version).unwrap();
-                // Sends relevant candidate block header values needed to construct a
-                // `mining.submit` message to the `receiver_share` in the task that is responsible
-                // for sending messages to the Upstream node.
-                if sender_share
-                    .try_send((nonce, job_id.unwrap(), version.unwrap(), time))
-                    .is_err()
-                {
-                    warn!("Share channel is not available");
-                    break;
+        std::thread::spawn(move || {
+            let mut hashes: u64 = 0;
+            let mut window_start = std::time::Instant::now();
+            loop {
+                // Perform one hash attempt if a header is available
+                let share_found = miner_cloned
+                    .safe_lock(|m| m.next_share())
+                    .unwrap()
+                    .is_ok();
+
+                // Count this as a hash if a header exists (i.e., a hash was attempted)
+                let has_header = miner_cloned.safe_lock(|m| m.header.is_some()).unwrap();
+                if has_header {
+                    hashes += 1;
                 }
-                // Introduce a delay of 0.2 seconds after sending a share
-                std::thread::sleep(Duration::from_millis(200));
+
+                if share_found {
+                    let nonce = miner_cloned.safe_lock(|m| m.header.unwrap().nonce).unwrap();
+                    let time = miner_cloned.safe_lock(|m| m.header.unwrap().time).unwrap();
+                    let job_id = miner_cloned.safe_lock(|m| m.job_id).unwrap();
+                    let version = miner_cloned.safe_lock(|m| m.version).unwrap();
+                    // Sends relevant candidate block header values needed to construct a
+                    // `mining.submit` message to the `receiver_share` in the task that is responsible
+                    // for sending messages to the Upstream node.
+                    if sender_share
+                        .try_send((nonce, job_id.unwrap(), version.unwrap(), time))
+                        .is_err()
+                    {
+                        warn!("Share channel is not available");
+                        return;
+                    }
+                }
+
+                // Increment nonce for next attempt (if a header is present)
+                miner_cloned
+                    .safe_lock(|m| m.header.as_mut().map(|h| h.nonce += 1))
+                    .unwrap();
+
+                // Periodically print hashrate (once per second window)
+                let elapsed = window_start.elapsed();
+                if elapsed.as_secs_f64() >= 1.0 {
+                    let hps = hashes as f64 / elapsed.as_secs_f64();
+                    info!("Hashrate: {:.2} H/s", hps);
+                    hashes = 0;
+                    window_start = std::time::Instant::now();
+                }
             }
-            miner_cloned
-                .safe_lock(|m| m.header.as_mut().map(|h| h.nonce += 1))
-                .unwrap();
         });
         // Task to receive relevant candidate block header values needed to construct a
         // `mining.submit` message. This message is contructed as a `client_to_server::Submit` and
@@ -264,6 +289,9 @@ impl Client {
                     Self::parse_message(client.clone(), Ok(incoming)).await;
                 }
                 ClientStatus::Subscribed => {
+                    // Suggest a low difficulty to trigger initial work assignment
+                    Self::send_suggest_difficulty(client.clone(), 1).await;
+                    // Then authorize the worker
                     Self::send_authorize(client.clone()).await;
                     break;
                 }
@@ -356,6 +384,21 @@ impl Client {
         let sender = self_.safe_lock(|s| s.sender_outgoing.clone()).unwrap();
 
         Self::send_message(sender, authorize).await;
+    }
+
+    // FIXME server currently bails if difficulty isn't an int.
+    pub(crate) async fn send_suggest_difficulty(self_: Arc<Mutex<Self>>, difficulty: i64) {
+        let id = time::SystemTime::now()
+            .duration_since(time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let message = json_rpc::Message::StandardRequest(json_rpc::StandardRequest {
+            id,
+            method: "mining.suggest_difficulty".to_string(),
+            params: serde_json::json!([difficulty]),
+        });
+        let sender = self_.safe_lock(|s| s.sender_outgoing.clone()).unwrap();
+        Self::send_message(sender, message).await;
     }
 }
 
