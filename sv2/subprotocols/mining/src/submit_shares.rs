@@ -1,5 +1,5 @@
 use alloc::{fmt, vec::Vec};
-use binary_sv2::{self, Deserialize, Serialize, Str0255, B032};
+use binary_sv2::{self, Deserialize, Serialize, Str0255, Sv2Option, B032};
 use core::convert::TryInto;
 
 /// Message used by downstream to send result of its hashing work to an upstream.
@@ -70,6 +70,9 @@ pub struct SubmitSharesExtended<'decoder> {
     /// The size of the provided extranonce must be equal to the negotiated extranonce size from
     /// channel opening flow.
     pub extranonce: B032<'decoder>,
+    /// Template propagation time to downstream for time based statistics at braidpool end
+    /// committed inside the `UnCommittedMetadata` field
+    pub time: Sv2Option<'decoder, u32>,
 }
 
 impl fmt::Display for SubmitSharesExtended<'_> {

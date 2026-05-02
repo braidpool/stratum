@@ -18,6 +18,7 @@
 //! Intended for use within mining server implementations that process SV2 share submissions and
 //! issue `SubmitShares.Success` messages. Not intended for use by mining clients.
 
+use crate::server::extended::BeadContext;
 use bitcoin::hashes::sha256d::Hash;
 use std::collections::HashSet;
 
@@ -32,13 +33,13 @@ use std::collections::HashSet;
 #[derive(Debug)]
 pub enum ShareValidationResult {
     /// The share is valid and accepted.
-    Valid(Hash),
+    Valid(Hash, Option<BeadContext>),
     /// The share solves a block.
     /// Contains:
     /// - `share_hash`: The hash of the share that solved the block.
     /// - `template_id`: The template ID associated with the job, or `None` for custom jobs.
     /// - `coinbase`: The serialized coinbase transaction for the block.
-    BlockFound(Hash, Option<u64>, Vec<u8>),
+    BlockFound(Hash, Option<u64>, Vec<u8>, Option<BeadContext>),
 }
 
 /// The error variants that can occur during share validation.

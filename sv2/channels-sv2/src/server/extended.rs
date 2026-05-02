@@ -53,15 +53,16 @@ use crate::{
 };
 use bitcoin::{
     blockdata::block::{Header, Version},
+    consensus::deserialize,
     hashes::sha256d::Hash,
     transaction::TxOut,
-    CompactTarget, Target,
+    CompactTarget, Target, Transaction,
 };
+use braidpool_common::compute_block_hash;
 use mining_sv2::{SetCustomMiningJob, SubmitSharesExtended};
 use std::{collections::HashMap, convert::TryInto, marker::PhantomData};
 use template_distribution_sv2::{NewTemplate, SetNewPrevHash as SetNewPrevHashTdp};
 use tracing::debug;
-
 /// Mining Server abstraction of a Sv2 Extended Channel.
 ///
 /// It keeps track of:
@@ -98,8 +99,17 @@ where
     expected_share_per_minute: f32,
     chain_tip: Option<ChainTip>,
     phantom: PhantomData<&'a ()>,
+    network_type: String,
 }
-
+#[derive(Debug, Clone)]
+//Holding all the resources required for the construction of the Bead object
+pub struct BeadContext {
+    pub candidate_block: bitcoin::Block,
+    pub extranonce_2_raw_value: Vec<u8>,
+    pub job_sent_timestamp: u32,
+    // TODO: Will be used as separate entity after altering `uncommitted_metadata`
+    pub extranonce_1_raw_value: Vec<u8>,
+}
 impl<'a, J> ExtendedChannel<'a, J>
 where
     J: JobStore<ExtendedJob<'a>>,
@@ -127,6 +137,7 @@ where
         expected_share_per_minute: f32,
         job_store: J,
         pool_tag_string: String,
+        network_type: String,
     ) -> Result<Self, ExtendedChannelError> {
         Self::new(
             channel_id,
@@ -141,6 +152,7 @@ where
             job_store,
             Some(pool_tag_string),
             None,
+            network_type,
         )
     }
 
@@ -168,6 +180,7 @@ where
         job_store: J,
         pool_tag_string: Option<String>,
         miner_tag_string: String,
+        network_type: String,
     ) -> Result<Self, ExtendedChannelError> {
         Self::new(
             channel_id,
@@ -182,6 +195,7 @@ where
             job_store,
             pool_tag_string,
             Some(miner_tag_string),
+            network_type,
         )
     }
 
@@ -200,6 +214,7 @@ where
         job_store: J,
         pool_tag: Option<String>,
         miner_tag: Option<String>,
+        network_type: String,
     ) -> Result<Self, ExtendedChannelError> {
         let target =
             match hash_rate_to_target(nominal_hashrate.into(), expected_share_per_minute.into()) {
@@ -246,6 +261,7 @@ where
             expected_share_per_minute,
             chain_tip: None,
             phantom: PhantomData,
+            network_type,
         })
     }
 
@@ -728,7 +744,7 @@ where
         };
 
         // convert the header hash to a target type for easy comparison
-        let share_hash = header.block_hash();
+        let share_hash = compute_block_hash(&header, &self.network_type);
         let raw_share_hash: [u8; 32] = *share_hash.to_raw_hash().as_ref();
         let share_hash_target = Target::from_le_bytes(raw_share_hash);
         let share_hash_as_diff = share_hash_target.difficulty_float();
@@ -770,10 +786,31 @@ where
             match job.get_origin() {
                 JobOrigin::NewTemplate(template) => {
                     let template_id = template.template_id;
+                    let txs = template.txs.clone();
+                    let mut bead_txs = Vec::new();
+                    for tx in txs.to_vec() {
+                        let tx: Transaction = deserialize(&tx).expect(
+                            "An error occurred while deserailziing transaction from raw bytes.",
+                        );
+                        bead_txs.push(tx);
+                    }
+                    // Construct and log the complete block using rust-bitcoin's Block struct
+                    let complete_block = bitcoin::Block {
+                        header,
+                        txdata: bead_txs,
+                    };
+                    // Bead context required for the formation of bead_propgation_result
+                    let bead_context: BeadContext = BeadContext {
+                        candidate_block: complete_block,
+                        extranonce_1_raw_value: extranonce_prefix.clone(),
+                        extranonce_2_raw_value: share.extranonce.to_vec(),
+                        job_sent_timestamp: share.time.into_inner().unwrap_or_default(),
+                    };
                     return Ok(ShareValidationResult::BlockFound(
                         share_hash.to_raw_hash(),
                         Some(template_id),
                         coinbase,
+                        Some(bead_context),
                     ));
                 }
                 JobOrigin::SetCustomMiningJob(_set_custom_mining_job) => {
@@ -781,6 +818,7 @@ where
                         share_hash.to_raw_hash(),
                         None,
                         coinbase,
+                        None,
                     ));
                 }
             }
@@ -803,8 +841,38 @@ where
 
             // update the best diff
             self.share_accounting.update_best_diff(share_hash_as_diff);
-
-            Ok(ShareValidationResult::Valid(share_hash.to_raw_hash()))
+            match job.get_origin() {
+                JobOrigin::NewTemplate(template) => {
+                    let txs = template.txs.clone();
+                    let mut bead_txs = Vec::new();
+                    for tx in txs.to_vec() {
+                        let tx: Transaction = deserialize(&tx).expect(
+                            "An error occurred while deserailziing transaction from raw bytes.",
+                        );
+                        bead_txs.push(tx);
+                    }
+                    // Construct and log the complete block using rust-bitcoin's Block struct
+                    let complete_block = bitcoin::Block {
+                        header,
+                        txdata: bead_txs,
+                    };
+                    // Bead context required for the formation of bead_propgation_result
+                    let bead_context: BeadContext = BeadContext {
+                        candidate_block: complete_block,
+                        extranonce_1_raw_value: extranonce_prefix.clone(),
+                        extranonce_2_raw_value: share.extranonce.to_vec(),
+                        job_sent_timestamp: share.time.into_inner().unwrap_or_default(),
+                    };
+                    return Ok(ShareValidationResult::Valid(
+                        share_hash.to_raw_hash(),
+                        Some(bead_context),
+                    ));
+                }
+                _ => {
+                    tracing::warn!("Share valid but does not satisfies the NetworkTarget and it CustomTemplate type");
+                }
+            };
+            Ok(ShareValidationResult::Valid(share_hash.to_raw_hash(), None))
         } else {
             Err(ShareValidationError::DoesNotMeetTarget)
         }
@@ -826,7 +894,7 @@ mod tests {
             share_accounting::{ShareValidationError, ShareValidationResult},
         },
     };
-    use binary_sv2::{Sv2Option, U256};
+    use binary_sv2::{Seq064K, Sv2Option, B016M, U256};
     use bitcoin::{transaction::TxOut, Amount, ScriptBuf, Target};
     use mining_sv2::{NewExtendedMiningJob, SetCustomMiningJob, SubmitSharesExtended};
     use std::convert::TryInto;
@@ -865,11 +933,12 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template = NewTemplate {
             template_id: 1,
             future_template: true,
@@ -888,6 +957,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1011,8 +1081,10 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -1026,7 +1098,7 @@ mod tests {
 
         let chain_tip = ChainTip::new(prev_hash, n_bits, ntime);
         channel.set_chain_tip(chain_tip);
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template = NewTemplate {
             template_id: 1,
             future_template: false,
@@ -1045,6 +1117,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1131,11 +1204,13 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template = NewTemplate {
             template_id: 1,
             future_template: true,
@@ -1154,6 +1229,8 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         let pubkey_hash = [
@@ -1211,11 +1288,12 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
         // channel target: 04325c53ef368eb04325c53ef368eb04325c53ef368eb04325c53ef368eb0431
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template_id = 1;
         let template = NewTemplate {
             template_id,
@@ -1235,6 +1313,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1279,13 +1358,14 @@ mod tests {
             ntime: 1745596971,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(share_valid_block.clone());
 
         assert!(matches!(
             res,
-            Ok(ShareValidationResult::BlockFound(_, _, _))
+            Ok(ShareValidationResult::BlockFound(_, _, _, _))
         ));
         assert_eq!(channel.get_share_accounting().get_blocks_found(), 1);
 
@@ -1332,11 +1412,12 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
         // channel target: 000aebbc990fff5144366f000aebbc990fff5144366f000aebbc990fff514435
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template_id = 1;
         let template = NewTemplate {
             template_id,
@@ -1356,6 +1437,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1400,6 +1482,8 @@ mod tests {
             ntime: 1745596971,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(share_low_diff);
@@ -1442,14 +1526,16 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
         // channel target is:
         // 0001179d9861a761ffdadd11c307c4fc04eea3a418f7d687584e4434af158205
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template_id = 1;
         let template = NewTemplate {
             template_id,
@@ -1469,6 +1555,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1515,10 +1602,11 @@ mod tests {
             ntime: 1745611105,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(valid_share);
-        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
+        assert!(matches!(res, Ok(ShareValidationResult::Valid(_, _))));
 
         // try to cheat by re-submitting the same share
         // with a different sequence number
@@ -1530,6 +1618,7 @@ mod tests {
             ntime: 1745611105,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(repeated_share);
@@ -1568,8 +1657,10 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -1613,6 +1704,7 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -1698,6 +1790,7 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -1755,9 +1848,10 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template = NewTemplate {
             template_id: 1,
             future_template: true,
@@ -1776,6 +1870,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         let pubkey_hash = [
@@ -1861,9 +1956,10 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template = NewTemplate {
             template_id: 1,
             future_template: false, // non-future/active job
@@ -1882,6 +1978,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         let pubkey_hash = [
@@ -1964,6 +2061,7 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
