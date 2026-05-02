@@ -32,3 +32,4 @@ trait-variant = "0.1.2"
 # requires the Rust 2024 edition, which is not supported by the 1.75 toolchain.
 quickcheck = ">= 1.0.3, < 1.1"
 quickcheck_macros = ">= 1.0.0, < 1.1"
+braidpool-common = {git = "https://github.com/Sansh2356/braidpool.git",branch="braidpool-common-utils"}

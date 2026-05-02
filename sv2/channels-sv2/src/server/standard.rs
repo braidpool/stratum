@@ -57,6 +57,7 @@ use bitcoin::{
     transaction::{OutPoint, Transaction, TxIn, TxOut, Version as TxVersion},
     CompactTarget, Sequence, Target,
 };
+use braidpool_common::compute_block_hash;
 use mining_sv2::SubmitSharesStandard;
 use std::{collections::HashMap, convert::TryInto, marker::PhantomData};
 use template_distribution_sv2::{NewTemplate, SetNewPrevHash};
@@ -95,6 +96,7 @@ where
     job_factory: JobFactory,
     chain_tip: Option<ChainTip>,
     phantom: PhantomData<&'a ()>,
+    network_type: String,
 }
 
 impl<'a, J> StandardChannel<'a, J>
@@ -122,6 +124,7 @@ where
         expected_share_per_minute: f32,
         job_store: J,
         pool_tag_string: String,
+        network_type: String,
     ) -> Result<Self, StandardChannelError> {
         Self::new(
             channel_id,
@@ -134,6 +137,7 @@ where
             job_store,
             Some(pool_tag_string),
             None,
+            network_type,
         )
     }
 
@@ -159,6 +163,7 @@ where
         job_store: J,
         pool_tag_string: Option<String>,
         miner_tag_string: String,
+        network_type: String,
     ) -> Result<Self, StandardChannelError> {
         Self::new(
             channel_id,
@@ -171,6 +176,7 @@ where
             job_store,
             pool_tag_string,
             Some(miner_tag_string),
+            network_type,
         )
     }
 
@@ -187,6 +193,7 @@ where
         job_store: J,
         pool_tag_string: Option<String>,
         miner_tag_string: Option<String>,
+        network_type: String,
     ) -> Result<Self, StandardChannelError> {
         let calculated_target =
             match hash_rate_to_target(nominal_hashrate.into(), expected_share_per_minute.into()) {
@@ -231,6 +238,7 @@ where
             chain_tip: None,
             job_store,
             phantom: PhantomData,
+            network_type,
         })
     }
 
@@ -621,7 +629,7 @@ where
         };
 
         // convert the header hash to a target type for easy comparison
-        let share_hash = header.block_hash();
+        let share_hash = compute_block_hash(&header, &self.network_type);
         let share_raw_hash: [u8; 32] = *share_hash.to_raw_hash().as_ref();
         let share_hash_target = Target::from_le_bytes(share_raw_hash);
         let share_hash_as_diff = share_hash_target.difficulty_float();
@@ -686,6 +694,7 @@ where
                 share_hash.to_raw_hash(),
                 Some(job.get_template().template_id),
                 serialized_coinbase,
+                None,
             ));
         }
 
@@ -707,7 +716,7 @@ where
             // update the best diff
             self.share_accounting.update_best_diff(share_hash_as_diff);
 
-            Ok(ShareValidationResult::Valid(share_hash.to_raw_hash()))
+            Ok(ShareValidationResult::Valid(share_hash.to_raw_hash(), None))
         } else {
             Err(ShareValidationError::DoesNotMeetTarget)
         }
@@ -729,7 +738,7 @@ mod tests {
             standard::StandardChannel,
         },
     };
-    use binary_sv2::Sv2Option;
+    use binary_sv2::{Seq064K, Sv2Option, B016M};
     use bitcoin::{transaction::TxOut, Amount, ScriptBuf, Target};
     use mining_sv2::{NewMiningJob, SubmitSharesStandard};
     use std::convert::TryInto;
@@ -766,11 +775,13 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let template = NewTemplate {
             template_id: 1,
             future_template: true,
@@ -789,6 +800,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 158,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -893,8 +905,10 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -905,7 +919,7 @@ mod tests {
         ]
         .into();
         let nbits = 503543726;
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         let chain_tip = ChainTip::new(prev_hash, nbits, ntime);
         let template = NewTemplate {
             template_id: 1,
@@ -925,6 +939,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 158,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -997,11 +1012,13 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         // channel target: 04325c53ef368eb04325c53ef368eb04325c53ef368eb04325c53ef368eb0431
         let template = NewTemplate {
             template_id: 1,
@@ -1021,6 +1038,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 158,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1072,7 +1090,7 @@ mod tests {
 
         assert!(matches!(
             res,
-            Ok(ShareValidationResult::BlockFound(_, _, _))
+            Ok(ShareValidationResult::BlockFound(_, _, _, _))
         ));
         assert_eq!(
             standard_channel.get_share_accounting().get_blocks_found(),
@@ -1123,9 +1141,10 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         // channel target: 000aebbc990fff5144366f000aebbc990fff5144366f000aebbc990fff514435
         let template = NewTemplate {
             template_id: 1,
@@ -1145,6 +1164,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 158,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1230,11 +1250,13 @@ mod tests {
             share_batch_size,
             expected_share_per_minute,
             job_store,
+            //Modifying according to the braidpool or non-braidpool coinbase construction
+            Some("".to_string()),
             None,
-            None,
+            "mainnet".to_string(),
         )
         .unwrap();
-
+        let dummy_data: Vec<B016M<'static>> = Vec::new();
         // channel target is:
         // 0001179d9861a761ffdadd11c307c4fc04eea3a418f7d687584e4434af158205
 
@@ -1256,6 +1278,7 @@ mod tests {
             .unwrap(),
             coinbase_tx_locktime: 158,
             merkle_path: vec![].try_into().unwrap(),
+            txs: Seq064K::new(dummy_data).unwrap(),
         };
 
         // match the original script format used to generate the coinbase_reward_outputs for the
@@ -1304,7 +1327,7 @@ mod tests {
         };
         let res = standard_channel.validate_share(valid_share);
 
-        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
+        assert!(matches!(res, Ok(ShareValidationResult::Valid(_, _))));
     }
 
     #[test]
@@ -1335,6 +1358,7 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -1373,6 +1397,7 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 
@@ -1458,6 +1483,7 @@ mod tests {
             job_store,
             None,
             None,
+            "mainnet".to_string(),
         )
         .unwrap();
 

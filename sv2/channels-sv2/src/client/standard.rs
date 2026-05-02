@@ -24,11 +24,11 @@ use bitcoin::{
     hashes::sha256d::Hash,
     CompactTarget, Target,
 };
+use braidpool_common::compute_block_hash;
 use mining_sv2::{
     NewExtendedMiningJob, NewMiningJob, SetNewPrevHash as SetNewPrevHashMp, SubmitSharesStandard,
 };
 use tracing::debug;
-
 /// A type alias representing a standard mining job tied to a specific `target`.
 pub type StandardJob<'a> = (NewMiningJob<'a>, Target);
 
@@ -59,6 +59,7 @@ pub struct StandardChannel<'a> {
     stale_jobs: HashMap<u32, StandardJob<'a>>,
     share_accounting: ShareAccounting,
     chain_tip: Option<ChainTip>,
+    network_type: String,
 }
 
 impl<'a> StandardChannel<'a> {
@@ -69,6 +70,7 @@ impl<'a> StandardChannel<'a> {
         extranonce_prefix: ExtranoncePrefix,
         target: Target,
         nominal_hashrate: f32,
+        network_type: String,
     ) -> Self {
         Self {
             channel_id,
@@ -82,6 +84,7 @@ impl<'a> StandardChannel<'a> {
             stale_jobs: HashMap::new(),
             share_accounting: ShareAccounting::new(),
             chain_tip: None,
+            network_type,
         }
     }
 
@@ -347,7 +350,7 @@ impl<'a> StandardChannel<'a> {
         };
 
         // convert the header hash to a target type for easy comparison
-        let share_hash = header.block_hash();
+        let share_hash = compute_block_hash(&header, &self.network_type);
         let raw_share_hash: [u8; 32] = *share_hash.to_raw_hash().as_ref();
         let share_hash_target = Target::from_le_bytes(raw_share_hash);
         let share_hash_as_diff = share_hash_target.difficulty_float();
@@ -377,7 +380,10 @@ impl<'a> StandardChannel<'a> {
             self.share_accounting
                 .track_validated_share(share.sequence_number, share_hash.to_raw_hash());
             self.share_accounting.increment_blocks_found();
-            return Ok(ShareValidationResult::BlockFound(share_hash.to_raw_hash()));
+            return Ok(ShareValidationResult::BlockFound(
+                share_hash.to_raw_hash(),
+                None,
+            ));
         }
 
         // check if the share hash meets the job target
@@ -395,7 +401,7 @@ impl<'a> StandardChannel<'a> {
             // update the best diff
             self.share_accounting.update_best_diff(share_hash_as_diff);
 
-            return Ok(ShareValidationResult::Valid(share_hash.to_raw_hash()));
+            return Ok(ShareValidationResult::Valid(share_hash.to_raw_hash(), None));
         }
 
         Err(ShareValidationError::DoesNotMeetTarget)
@@ -433,6 +439,7 @@ mod tests {
             ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
             target,
             nominal_hashrate,
+            "mainnet".to_string(),
         );
 
         let future_job = NewMiningJob {
@@ -496,6 +503,7 @@ mod tests {
             ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
             target,
             nominal_hashrate,
+            "mainnet".to_string(),
         );
 
         let ntime: u32 = 1746839905;
@@ -550,6 +558,7 @@ mod tests {
             ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
             target,
             nominal_hashrate,
+            "mainnet".to_string(),
         );
 
         let future_job = NewMiningJob {
@@ -597,7 +606,7 @@ mod tests {
 
         let res = channel.validate_share(share_valid_block.clone());
 
-        assert!(matches!(res, Ok(ShareValidationResult::BlockFound(_))));
+        assert!(matches!(res, Ok(ShareValidationResult::BlockFound(_, _))));
         assert_eq!(channel.get_share_accounting().get_blocks_found(), 1);
 
         // re-submitting the same valid block must be rejected as duplicate
@@ -632,6 +641,7 @@ mod tests {
             ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
             target,
             nominal_hashrate,
+            "mainnet".to_string(),
         );
 
         let future_job = NewMiningJob {
@@ -708,6 +718,7 @@ mod tests {
             ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
             target,
             nominal_hashrate,
+            "mainnet".to_string(),
         );
 
         let future_job = NewMiningJob {
@@ -755,6 +766,6 @@ mod tests {
 
         let res = channel.validate_share(valid_share);
 
-        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
+        assert!(matches!(res, Ok(ShareValidationResult::Valid(_, _))));
     }
 }

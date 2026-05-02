@@ -4,6 +4,9 @@
 //! **Extended Channel** within a mining client.
 
 extern crate alloc;
+use braidpool_common::compute_block_hash;
+use std::time::UNIX_EPOCH;
+
 use super::HashMap;
 use crate::{
     bip141::try_strip_bip141,
@@ -40,7 +43,7 @@ use tracing::debug;
 /// - A [`NewExtendedMiningJob`] message
 /// - The `extranonce_prefix` in use when the job was created
 /// - The target of the job
-pub type ExtendedJob<'a> = (NewExtendedMiningJob<'a>, Vec<u8>, Target);
+pub type ExtendedJob<'a> = (NewExtendedMiningJob<'a>, Vec<u8>, Target, Option<u32>);
 
 /// Mining Client abstraction for the state management of an Sv2 Extended Channel.
 ///
@@ -78,6 +81,8 @@ pub struct ExtendedChannel<'a> {
     stale_jobs: HashMap<u32, ExtendedJob<'a>>,
     share_accounting: ShareAccounting,
     chain_tip: Option<ChainTip>,
+    //Network type on the basis of which hash shall be computed
+    network_type: String,
 }
 
 impl<'a> ExtendedChannel<'a> {
@@ -90,6 +95,7 @@ impl<'a> ExtendedChannel<'a> {
         nominal_hashrate: f32,
         version_rolling: bool,
         rollable_extranonce_size: u16,
+        network_type: String,
     ) -> Self {
         Self {
             channel_id,
@@ -105,6 +111,7 @@ impl<'a> ExtendedChannel<'a> {
             stale_jobs: HashMap::new(),
             share_accounting: ShareAccounting::new(),
             chain_tip: None,
+            network_type,
         }
     }
 
@@ -280,10 +287,26 @@ impl<'a> ExtendedChannel<'a> {
                 if let Some(active_job) = self.active_job.clone() {
                     self.past_jobs.insert(active_job.0.job_id, active_job);
                 }
+
+                //While submitting shares either that share will be active or available as a past share
+                //So storing timestamp only for past jobs or for active jobs to be shared with upstream
+                let current_system_time = std::time::SystemTime::now();
+                let duration_since_epoch = match current_system_time.duration_since(UNIX_EPOCH) {
+                    Ok(duration) => duration,
+                    Err(error) => {
+                        tracing::error!(
+                            "An error occurred while fetching timestamp - {}",
+                            error.to_string()
+                        );
+                        panic!()
+                    }
+                };
+                let unix_timestamp = duration_since_epoch.as_secs() as u32;
                 self.active_job = Some((
                     new_extended_mining_job,
                     self.extranonce_prefix.as_bytes().to_vec(),
                     self.target,
+                    Some(unix_timestamp),
                 ));
             }
             None => {
@@ -293,6 +316,7 @@ impl<'a> ExtendedChannel<'a> {
                         new_extended_mining_job,
                         self.extranonce_prefix.as_bytes().to_vec(),
                         self.target,
+                        None,
                     ),
                 );
             }
@@ -402,10 +426,25 @@ impl<'a> ExtendedChannel<'a> {
         if let Some(active_job) = self.active_job.clone() {
             self.past_jobs.insert(active_job.0.job_id, active_job);
         }
+        let current_system_time = std::time::SystemTime::now();
+        let duration_since_epoch = match current_system_time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration,
+            Err(error) => {
+                tracing::error!(
+                    "An error occurred while fetching timestamp - {}",
+                    error.to_string()
+                );
+                panic!()
+            }
+        };
+
+        let unix_timestamp = duration_since_epoch.as_secs() as u32;
+
         self.active_job = Some((
             new_extended_mining_job,
             self.extranonce_prefix.as_bytes().to_vec(),
             self.target,
+            Some(unix_timestamp),
         ));
 
         Ok(())
@@ -453,6 +492,21 @@ impl<'a> ExtendedChannel<'a> {
         match self.future_jobs.remove(&set_new_prev_hash.job_id) {
             Some(mut activated_job) => {
                 activated_job.0.min_ntime = Sv2Option::new(Some(set_new_prev_hash.min_ntime));
+                let current_system_time = std::time::SystemTime::now();
+                let duration_since_epoch = match current_system_time.duration_since(UNIX_EPOCH) {
+                    Ok(duration) => duration,
+                    Err(error) => {
+                        tracing::error!(
+                            "An error occurred while fetching timestamp - {}",
+                            error.to_string()
+                        );
+                        panic!()
+                    }
+                };
+
+                let unix_timestamp = duration_since_epoch.as_secs() as u32;
+
+                activated_job.3 = Some(unix_timestamp);
                 self.active_job = Some(activated_job);
             }
             None => {
@@ -566,7 +620,7 @@ impl<'a> ExtendedChannel<'a> {
         };
 
         // convert the header hash to a target type for easy comparison
-        let share_hash = header.block_hash();
+        let share_hash = compute_block_hash(&header, &self.network_type);
         let raw_share_hash: [u8; 32] = *share_hash.to_raw_hash().as_ref();
         let share_hash_target = Target::from_le_bytes(raw_share_hash);
         let share_hash_as_diff = share_hash_target.difficulty_float();
@@ -584,7 +638,7 @@ impl<'a> ExtendedChannel<'a> {
             bytes_to_hex(&job_target_bytes),
             format!("{:x}", network_target)
         );
-
+        let block_propagation_time = job.3;
         // check if a block was found
         if network_target.is_met_by(share_hash) {
             if self
@@ -596,7 +650,10 @@ impl<'a> ExtendedChannel<'a> {
             self.share_accounting
                 .track_validated_share(share.sequence_number, share_hash.to_raw_hash());
             self.share_accounting.increment_blocks_found();
-            return Ok(ShareValidationResult::BlockFound(share_hash.to_raw_hash()));
+            return Ok(ShareValidationResult::BlockFound(
+                share_hash.to_raw_hash(),
+                block_propagation_time,
+            ));
         }
 
         // check if the share hash meets the job target
@@ -614,7 +671,10 @@ impl<'a> ExtendedChannel<'a> {
             // update the best diff
             self.share_accounting.update_best_diff(share_hash_as_diff);
 
-            return Ok(ShareValidationResult::Valid(share_hash.to_raw_hash()));
+            return Ok(ShareValidationResult::Valid(
+                share_hash.to_raw_hash(),
+                block_propagation_time,
+            ));
         }
 
         Err(ShareValidationError::DoesNotMeetTarget)
@@ -635,7 +695,7 @@ mod tests {
     use mining_sv2::{
         NewExtendedMiningJob, SetNewPrevHash as SetNewPrevHashMp, SubmitSharesExtended,
     };
-    use std::convert::TryInto;
+    use std::{convert::TryInto, time::UNIX_EPOCH};
 
     #[test]
     fn test_future_job_activation_flow() {
@@ -659,6 +719,7 @@ mod tests {
             nominal_hashrate,
             version_rolling,
             rollable_extranonce_size,
+            "mainnet".to_string(),
         );
 
         let future_job = NewExtendedMiningJob {
@@ -705,7 +766,18 @@ mod tests {
             nbits: 503543726,
             min_ntime: ntime,
         };
-
+        let current_system_time = std::time::SystemTime::now();
+        let duration_since_epoch = match current_system_time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration,
+            Err(error) => {
+                tracing::error!(
+                    "An error occurred while fetching timestamp - {}",
+                    error.to_string()
+                );
+                panic!()
+            }
+        };
+        let unix_timestamp = duration_since_epoch.as_secs() as u32;
         channel.on_set_new_prev_hash(set_new_prev_hash).unwrap();
 
         assert!(channel.get_future_jobs().is_empty());
@@ -718,7 +790,8 @@ mod tests {
             Some(&(
                 previously_future_job,
                 extranonce_prefix,
-                channel.get_target().clone()
+                channel.get_target().clone(),
+                Some(unix_timestamp)
             ))
         );
     }
@@ -745,6 +818,7 @@ mod tests {
             nominal_hashrate,
             version_rolling,
             rollable_extranonce_size,
+            "mainnet".to_string(),
         );
 
         let ntime: u32 = 1746839905;
@@ -771,7 +845,18 @@ mod tests {
             .unwrap(),
             merkle_path: vec![].try_into().unwrap(),
         };
-
+        let current_system_time = std::time::SystemTime::now();
+        let duration_since_epoch = match current_system_time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration,
+            Err(error) => {
+                tracing::error!(
+                    "An error occurred while fetching timestamp - {}",
+                    error.to_string()
+                );
+                panic!()
+            }
+        };
+        let unix_timestamp = duration_since_epoch.as_secs() as u32;
         channel
             .on_new_extended_mining_job(active_job.clone())
             .unwrap();
@@ -782,7 +867,8 @@ mod tests {
             Some(&(
                 active_job.clone(),
                 extranonce_prefix.clone(),
-                channel.get_target().clone()
+                channel.get_target().clone(),
+                Some(unix_timestamp)
             ))
         );
         assert_eq!(channel.get_past_jobs().len(), 0);
@@ -799,7 +885,8 @@ mod tests {
             Some(&(
                 new_active_job,
                 extranonce_prefix,
-                channel.get_target().clone()
+                channel.get_target().clone(),
+                Some(unix_timestamp)
             ))
         );
         assert_eq!(channel.get_past_jobs().len(), 1);
@@ -826,6 +913,7 @@ mod tests {
             nominal_hashrate,
             version_rolling,
             rollable_extranonce_size,
+            "mainnet".to_string(),
         );
 
         let future_job = NewExtendedMiningJob {
@@ -885,11 +973,12 @@ mod tests {
             ntime: 1745596971,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(share_valid_block.clone());
 
-        assert!(matches!(res, Ok(ShareValidationResult::BlockFound(_))));
+        assert!(matches!(res, Ok(ShareValidationResult::BlockFound(_, _))));
         assert_eq!(channel.get_share_accounting().get_blocks_found(), 1);
 
         // re-submitting the same valid block must be rejected as duplicate
@@ -927,6 +1016,7 @@ mod tests {
             nominal_hashrate,
             version_rolling,
             rollable_extranonce_size,
+            "mainnet".to_string(),
         );
 
         let future_job = NewExtendedMiningJob {
@@ -986,6 +1076,7 @@ mod tests {
             ntime: 1745596971,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(share_low_diff);
@@ -1022,6 +1113,7 @@ mod tests {
             nominal_hashrate,
             version_rolling,
             rollable_extranonce_size,
+            "mainnet".to_string(),
         );
 
         let future_job = NewExtendedMiningJob {
@@ -1081,11 +1173,12 @@ mod tests {
             ntime: 1745596971,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(valid_share);
 
-        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
+        assert!(matches!(res, Ok(ShareValidationResult::Valid(_, _))));
 
         // try to cheat by re-submitting the same share
         // with a different sequence number
@@ -1097,6 +1190,7 @@ mod tests {
             ntime: 1745596971,
             version: 536870912,
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+            time: Sv2Option::new(None),
         };
 
         let res = channel.validate_share(repeated_share);
